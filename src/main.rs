@@ -122,7 +122,19 @@ fn show(results: &mut Vec<Video>, target: &str) {
     }
 }
 
+/// First-run check: names the missing tools so a new user knows what to install.
+fn missing_tools() -> Vec<&'static str> {
+    ["yt-dlp", "mpv"]
+        .into_iter()
+        .filter(|t| Command::new(t).arg("--version").output().is_err())
+        .collect()
+}
+
 fn main() {
+    let missing = missing_tools();
+    if !missing.is_empty() {
+        eprintln!("missing: {0}\ninstall with: brew install {0}   (or your package manager)\n", missing.join(" "));
+    }
     let mut rl = DefaultEditor::new().expect("terminal");
     let mut results: Vec<Video> = vec![];
     println!("\x1b[31m(▶)\x1b[0m earbud — type to search, number to play, help for more");
