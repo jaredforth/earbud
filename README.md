@@ -2,6 +2,9 @@
 
 # earbud
 
+[![CI](https://github.com/jaredforth/earbud/actions/workflows/ci.yml/badge.svg)](https://github.com/jaredforth/earbud/actions/workflows/ci.yml)
+[![coverage](https://codecov.io/gh/jaredforth/earbud/graph/badge.svg)](https://codecov.io/gh/jaredforth/earbud)
+
 Search and listen to YouTube from the terminal. A small REPL over
 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (search) and [`mpv`](https://mpv.io) (audio-only playback).
 
