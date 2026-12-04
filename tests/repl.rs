@@ -1,0 +1,98 @@
+//! End-to-end: run the real binary against stub `yt-dlp`/`mpv` scripts on PATH.
+use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::PathBuf, process::{Command, Stdio}};
+
+const YTDLP: &str = "#!/bin/sh
+for a in \"$@\"; do last=\"$a\"; done
+case \"$last\" in
+  *none*) ;;
+  *fail*) echo boom >&2; exit 1;;
+  *) printf 'id1\\tTitle One\\t1:00\\tChan\\tUC1\\nid2\\tTitle Two\\t2:00\\tChan\\tNA\\n';;
+esac
+";
+const MPV: &str = "#!/bin/sh\necho \"mpv $*\"\n";
+
+fn run(name: &str, tools: &[(&str, &str)], input: &str) -> (String, String) {
+    let dir: PathBuf = std::env::temp_dir().join(format!("earbud-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (n, body) in tools {
+        let p = dir.join(n);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_earbud"))
+        .env("PATH", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
+}
+
+#[test]
+fn full_session() {
+    let input = "\n1\nlofi\nlist\n1\nchannel 1\nchannel 2\nchannel 9\nopen http://x/playlist\nnone\nfail\nhelp\n";
+    let (out, err) = run("full", &[("yt-dlp", YTDLP), ("mpv", MPV)], input);
+    assert!(out.contains("no result 1; search first"));
+    assert!(out.contains(" 1. Title One [1:00] — Chan"));
+    assert!(out.contains("▶ Title One [1:00]"));
+    assert!(out.contains("no channel for result 2; search first"));
+    assert!(out.contains("no channel for result 9; search first"));
+    assert!(out.contains("no results"));
+    assert!(out.contains("list a channel or playlist URL"));
+    assert!(err.contains("boom"));
+    assert!(!err.contains("missing:"));
+}
+
+#[test]
+fn missing_tools_are_reported() {
+    let (_, err) = run("none", &[], "lofi\n");
+    assert!(err.contains("missing: yt-dlp mpv"));
+    assert!(err.contains("can't run yt-dlp"));
+}
+
+#[test]
+fn missing_mpv_is_reported_on_play() {
+    let (_, err) = run("nompv", &[("yt-dlp", YTDLP)], "lofi\n1\nquit\n");
+    assert!(err.contains("missing: mpv"));
+    assert!(err.contains("can't run mpv"));
+}
+
+/// Ctrl-C at the prompt must not quit; needs a real tty, so use a pty.
+#[test]
+fn ctrl_c_keeps_running() {
+    use std::{fs::File, io::Read, os::fd::{FromRawFd, OwnedFd}};
+    let (mut m, mut s) = (0, 0);
+    // a 0x0 pty makes rustyline query the cursor position and wait forever
+    assert_eq!(unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+    let ws = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+    assert_eq!(unsafe { libc::ioctl(s, libc::TIOCSWINSZ, &ws) }, 0);
+    let (mut master, slave) = unsafe { (File::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_earbud"))
+        .env("PATH", "")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    // wait for output after each keystroke instead of sleeping: startup speed varies
+    let mut out = String::new();
+    let mut from = 0;
+    for (send, expect) in [(&b""[..], "earbud> "), (b"\x03", "earbud> "), (b"help\r", "While playing"), (b"", "earbud> "), (b"\x04", "")] {
+        master.write_all(send).unwrap();
+        let mut buf = [0u8; 4096];
+        while !out[from..].contains(expect) {
+            match master.read(&mut buf) {
+                Ok(n @ 1..) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                _ => break,
+            }
+        }
+        from = out.len();
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(out.contains("search YouTube"), "REPL quit on ctrl-c: {out}");
+}

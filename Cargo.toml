@@ -11,3 +11,6 @@ categories = ["command-line-utilities", "multimedia::audio"]
 
 [dependencies]
 rustyline = "14"
+
+[dev-dependencies]
+libc = "0.2"
