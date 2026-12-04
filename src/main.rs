@@ -7,6 +7,7 @@ struct Video {
     title: String,
     duration: String,
     channel: String,
+    channel_id: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -16,10 +17,12 @@ enum Cmd {
     Help,
     List,
     Play(usize),
+    Channel(usize),
+    Open(String),
     Search(String),
 }
 
-const HELP: &str = "<text>  search YouTube\n<number>  play that result (audio only)\nlist     show last results\nhelp     this help\nquit     exit (or ctrl-d)\nWhile playing: space pauses, q stops.";
+const HELP: &str = "<text>  search YouTube\n<number>  play that result (audio only)\nlist     show last results\nchannel <number>  list that result's channel uploads\nopen <url>  list a channel or playlist URL\nhelp     this help\nquit     exit (or ctrl-d)\nWhile playing: space pauses, q stops.";
 
 fn parse_command(line: &str) -> Cmd {
     let line = line.trim();
@@ -28,6 +31,11 @@ fn parse_command(line: &str) -> Cmd {
         "quit" | "exit" => Cmd::Quit,
         "help" | "?" => Cmd::Help,
         "list" => Cmd::List,
+        _ if line.starts_with("channel ") => match line[8..].trim().parse() {
+            Ok(n) => Cmd::Channel(n),
+            Err(_) => Cmd::Search(line.to_string()),
+        },
+        _ if line.starts_with("open ") => Cmd::Open(line[5..].trim().to_string()),
         _ => match line.parse::<usize>() {
             Ok(n) => Cmd::Play(n),
             Err(_) => Cmd::Search(line.to_string()),
@@ -44,6 +52,7 @@ fn parse_videos(out: &str) -> Vec<Video> {
                 title: f.next()?.into(),
                 duration: f.next()?.into(),
                 channel: f.next().unwrap_or("").into(),
+                channel_id: f.next().filter(|s| *s != "NA").unwrap_or("").into(),
             })
         })
         .collect()
@@ -58,12 +67,13 @@ fn select(results: &[Video], n: usize) -> Option<&Video> {
     results.get(n.wrapping_sub(1))
 }
 
-fn search_args(query: &str) -> Vec<String> {
+fn search_args(target: &str) -> Vec<String> {
     vec![
         "--flat-playlist".into(),
         "--print".into(),
-        "%(id)s\t%(title)s\t%(duration_string)s\t%(channel)s".into(),
-        format!("ytsearch10:{query}"),
+        "%(id)s\t%(title)s\t%(duration_string)s\t%(channel)s\t%(channel_id)s".into(),
+        "--playlist-end=25".into(),
+        target.into(),
     ]
 }
 
@@ -79,15 +89,19 @@ fn mpv_args(id: &str) -> Vec<String> {
 }
 
 // Process glue below: thin wrappers, exercised by hand rather than unit tests.
-fn search(query: &str) -> Result<Vec<Video>, String> {
+fn fetch(target: &str) -> Result<Vec<Video>, String> {
     let out = Command::new("yt-dlp")
-        .args(search_args(query))
+        .args(search_args(target))
         .output()
         .map_err(|e| format!("can't run yt-dlp (brew install yt-dlp): {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(parse_videos(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn channel_url(v: &Video) -> Option<String> {
+    (!v.channel_id.is_empty()).then(|| format!("https://www.youtube.com/channel/{}/videos", v.channel_id))
 }
 
 fn play(v: &Video) {
@@ -97,10 +111,21 @@ fn play(v: &Video) {
     }
 }
 
+fn show(results: &mut Vec<Video>, target: &str) {
+    match fetch(target) {
+        Ok(r) if r.is_empty() => println!("no results"),
+        Ok(r) => {
+            *results = r;
+            results.iter().enumerate().for_each(|(i, v)| println!("{}", format_video(i, v)));
+        }
+        Err(e) => eprintln!("{e}"),
+    }
+}
+
 fn main() {
     let mut rl = DefaultEditor::new().expect("terminal");
     let mut results: Vec<Video> = vec![];
-    println!("earbud — type to search, number to play, help for more");
+    println!("\x1b[31m(▶)\x1b[0m earbud — type to search, number to play, help for more");
     loop {
         let line = match rl.readline("earbud> ") {
             Ok(l) => l,
@@ -117,14 +142,12 @@ fn main() {
                 Some(v) => play(v),
                 None => println!("no result {n}; search first"),
             },
-            Cmd::Search(q) => match search(&q) {
-                Ok(r) if r.is_empty() => println!("no results"),
-                Ok(r) => {
-                    results = r;
-                    results.iter().enumerate().for_each(|(i, v)| println!("{}", format_video(i, v)));
-                }
-                Err(e) => eprintln!("{e}"),
+            Cmd::Channel(n) => match select(&results, n).and_then(channel_url) {
+                Some(u) => show(&mut results, &u),
+                None => println!("no channel for result {n}; search first"),
             },
+            Cmd::Open(u) => show(&mut results, &u),
+            Cmd::Search(q) => show(&mut results, &format!("ytsearch10:{q}")),
         }
     }
 }
@@ -134,7 +157,7 @@ mod tests {
     use super::*;
 
     fn v(id: &str) -> Video {
-        Video { id: id.into(), title: "T".into(), duration: "1:00".into(), channel: "C".into() }
+        Video { id: id.into(), title: "T".into(), duration: "1:00".into(), channel: "C".into(), channel_id: "UC1".into() }
     }
 
     #[test]
@@ -148,15 +171,18 @@ mod tests {
         assert_eq!(parse_command("list"), Cmd::List);
         assert_eq!(parse_command(" 3 "), Cmd::Play(3));
         assert_eq!(parse_command("bill evans"), Cmd::Search("bill evans".into()));
+        assert_eq!(parse_command("channel 2"), Cmd::Channel(2));
+        assert_eq!(parse_command("channel foo"), Cmd::Search("channel foo".into()));
+        assert_eq!(parse_command("open https://y/x"), Cmd::Open("https://y/x".into()));
         assert_eq!(parse_command("-1"), Cmd::Search("-1".into()));
     }
 
     #[test]
     fn parses_videos() {
-        let out = "a\tTitle A\t1:00\tChan A\nb\tTitle B\t2:00\t\nbad line\n";
+        let out = "a\tTitle A\t1:00\tChan A\tNA\nb\tTitle B\t2:00\t\nbad line\n";
         let vs = parse_videos(out);
         assert_eq!(vs.len(), 2);
-        assert_eq!(vs[0], Video { id: "a".into(), title: "Title A".into(), duration: "1:00".into(), channel: "Chan A".into() });
+        assert_eq!(vs[0], Video { id: "a".into(), title: "Title A".into(), duration: "1:00".into(), channel: "Chan A".into(), channel_id: "".into() });
         assert_eq!(vs[1].channel, "");
         // missing channel field entirely still parses
         assert_eq!(parse_videos("c\tT\t3:00")[0].channel, "");
@@ -167,6 +193,14 @@ mod tests {
     fn formats_video() {
         assert_eq!(format_video(0, &v("x")), " 1. T [1:00] — C");
         assert_eq!(format_video(9, &v("x")), "10. T [1:00] — C");
+    }
+
+    #[test]
+    fn builds_channel_url() {
+        assert_eq!(channel_url(&v("x")).unwrap(), "https://www.youtube.com/channel/UC1/videos");
+        let mut no = v("x");
+        no.channel_id.clear();
+        assert!(channel_url(&no).is_none());
     }
 
     #[test]
@@ -181,7 +215,7 @@ mod tests {
 
     #[test]
     fn builds_args() {
-        let s = search_args("lofi");
+        let s = search_args("ytsearch10:lofi");
         assert_eq!(s.last().unwrap(), "ytsearch10:lofi");
         assert!(s.contains(&"--flat-playlist".to_string()));
         let m = mpv_args("abc");
