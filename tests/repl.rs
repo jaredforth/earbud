@@ -86,6 +86,8 @@ fn ctrl_c_keeps_running() {
         master.write_all(send).unwrap();
         let mut buf = [0u8; 4096];
         while !out[from..].contains(expect) {
+            let mut pfd = libc::pollfd { fd: m, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 15_000) } > 0, "timed out waiting for {expect:?}; output so far: {out:?}");
             match master.read(&mut buf) {
                 Ok(n @ 1..) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
                 _ => break,
