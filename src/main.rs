@@ -36,7 +36,7 @@ fn search(query: &str) -> Result<Vec<Video>, String> {
 fn play(v: &Video) {
     println!("▶ {} [{}]", v.title, v.duration);
     let url = format!("https://www.youtube.com/watch?v={}", v.id);
-    match Command::new("mpv").args(["--no-video", "--ytdl-format=bestaudio", &url]).status() {
+    match Command::new("mpv").args(["--no-video", "--ytdl-format=bestaudio", "--msg-level=all=no,statusline=status", "--term-playing-msg=", "--term-status-msg=${time-pos} / ${duration}", &url]).status() {
         Ok(_) => {}
         Err(e) => eprintln!("can't run mpv (brew install mpv): {e}"),
     }
