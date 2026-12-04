@@ -1,3 +1,5 @@
+<p align="center"><img src="logo.svg" alt="earbud logo" width="96"></p>
+
 # earbud
 
 Search and listen to YouTube from the terminal. A small REPL over
