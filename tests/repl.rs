@@ -4,17 +4,25 @@ use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::PathBuf, process::{
 const YTDLP: &str = "#!/bin/sh
 for a in \"$@\"; do last=\"$a\"; done
 case \"$*\" in
-  *playlist_title*) case \"$last\" in *MPREb_x*) echo 'Album - Cool';; esac; exit 0;;
+  \"-g \"*) case \"$last\" in *v=T2*) exit 1;; esac; echo \"http://direct/${last##*=}\"; exit 0;;
+  *playlist_title*) case \"$last\" in *MPREb_x*) printf 'Album - Cool\\tCool Artist, Guest - Topic\\n';; *watch?v=S1*) printf 'NA\\tSong Artist\\n';; esac; exit 0;;
 esac
 case \"$last\" in
-  *music.youtube.com/search*) printf 'S1\\tSong\\t3:00\\tNA\\tNA\\thttps://music.youtube.com/watch?v=S1\\nMPREb_x\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/MPREb_x\\nMPREb_y\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/MPREb_y\\nUCart\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/UCart\\n';;
+  *music.youtube.com/search?q=fail*) echo boom >&2; exit 1;;
+  *music.youtube.com/search*sp=EgWKAQIIAW*) printf 'S1\\tSong\\t3:00\\tNA\\tNA\\thttps://music.youtube.com/watch?v=S1\\n';;
+  *music.youtube.com/search*sp=EgWKAQIYAW*) printf 'MPREb_x\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/MPREb_x\\nMPREb_y\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/MPREb_y\\n';;
+  *browse/MPREb_y*) ;;
   *browse/MPREb_x*) printf 'T1\\tTrack 1\\t1:00\\nT2\\tTrack 2\\t2:00\\n';;
   *none*) ;;
   *fail*) echo boom >&2; exit 1;;
   *) printf 'id1\\tTitle One\\t1:00\\tChan\\tUC1\\nid2\\tTitle Two\\t2:00\\tChan\\tNA\\n';;
 esac
 ";
-const MPV: &str = "#!/bin/sh\necho \"mpv $*\"\n";
+// echoes its args, then the playlist file it was given
+const MPV: &str = "#!/bin/sh
+echo \"mpv $*\"
+for a; do case \"$a\" in --playlist=*) while read -r l; do echo \"$l\"; done < \"${a#--playlist=}\";; esac; done
+";
 
 fn run(name: &str, tools: &[(&str, &str)], input: &str) -> (String, String) {
     let dir: PathBuf = std::env::temp_dir().join(format!("earbud-{name}-{}", std::process::id()));
@@ -27,6 +35,7 @@ fn run(name: &str, tools: &[(&str, &str)], input: &str) -> (String, String) {
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_earbud"))
         .env("PATH", &dir)
+        .env("EARBUD_STREAM_WAIT", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -49,26 +58,32 @@ fn full_session() {
     assert!(out.contains("no channel for result 9; search first"));
     assert!(out.contains("no results"));
     assert!(out.contains("list a channel or playlist URL"));
-    assert!(!out.contains("watch?v=id2"), "picking from a search plays only that result");
+    assert!(out.contains("http://direct/id1"), "plays the pre-resolved stream URL");
+    assert!(!out.contains("direct/id2"), "picking from a search plays only that result");
     assert!(err.contains("boom"));
     assert!(!err.contains("missing:"));
 }
 
 #[test]
 fn music_mode_albums_and_all() {
-    let input = "all\nmusic\nbill evans\nlist\n2\n1\nall\nmusic\nquit\n";
-    let (out, _) = run("music", &[("yt-dlp", YTDLP), ("mpv", MPV)], input);
+    let input = "all\nmusic\nbill evans\nlist\n3\n2\n1\nall\nback\nfail\nmusic\nquit\n";
+    let (out, err) = run("music", &[("yt-dlp", YTDLP), ("mpv", MPV)], input);
     assert!(out.contains("nothing to play; search first"));
     assert!(out.contains("music mode on"));
-    assert!(out.contains(" 1. Song [3:00]"));
-    assert!(out.contains(" 2. Album - Cool"));
-    assert!(out.contains(" 3. MPREb_y"), "unresolved album falls back to its id");
-    assert!(!out.contains("UCart"), "artist pages can't be listed, so they are hidden");
+    assert!(out.contains("no results"), "an album with no tracks leaves the list alone");
+    assert!(out.contains(" 1. Song [3:00] — Song Artist"));
+    assert!(out.contains(" 2. [album] Cool — Cool Artist"));
+    assert!(out.contains(" 3. [album] MPREb_y"), "unresolved album falls back to its id");
     assert!(out.contains(" 1. Track 1 [1:00]"));
-    // picking track 1 of an album queues the rest (T1 then T2); `all` does too
-    assert_eq!(out.matches("watch?v=T1 https://www.youtube.com/watch?v=T2").count(), 2);
+    // picking track 1 of an album queues the rest (T1 then T2); `all` does too. Every entry carries its
+    // title; T2's stream URL fails to resolve in the stub, so it falls back to the watch URL.
+    let queue = "#EXTINF:-1,Track 1\nhttp://direct/T1\n#EXTINF:-1,Track 2\nhttps://www.youtube.com/watch?v=T2\n";
+    assert_eq!(out.matches(queue).count(), 2);
     assert!(out.contains("--input-conf="));
     assert!(out.contains("music mode off"));
+    assert!(err.contains("boom"), "a failing songs search reports its error");
+    // `back` after opening the album shows the search list again (search, list, back)
+    assert_eq!(out.matches(" 1. Song [3:00]").count(), 3);
 }
 
 #[test]
@@ -85,7 +100,8 @@ fn missing_mpv_is_reported_on_play() {
     assert!(err.contains("can't run mpv"));
 }
 
-/// Ctrl-C at the prompt must not quit; needs a real tty, so use a pty.
+/// Ctrl-C at the prompt must not quit, and backspace on an empty prompt means `back`.
+/// Needs a real tty, so use a pty.
 #[test]
 fn ctrl_c_keeps_running() {
     use std::{fs::File, io::Read, os::fd::{FromRawFd, OwnedFd}};
@@ -105,7 +121,7 @@ fn ctrl_c_keeps_running() {
     // wait for output after each keystroke instead of sleeping: startup speed varies
     let mut out = String::new();
     let mut from = 0;
-    for (send, expect) in [(&b""[..], "earbud> "), (b"\x03", "earbud> "), (b"help\r", "While playing"), (b"", "earbud> "), (b"\x04", "")] {
+    for (send, expect) in [(&b""[..], "earbud> "), (b"\x03", "earbud> "), (b"ab\x7f\x7f\x7f", "nothing to go back to"), (b"", "earbud> "), (b"help\r", "While playing"), (b"", "earbud> "), (b"\x04", "")] {
         master.write_all(send).unwrap();
         let mut buf = [0u8; 4096];
         while !out[from..].contains(expect) {

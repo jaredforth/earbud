@@ -1,7 +1,12 @@
-use rustyline::{error::ReadlineError, DefaultEditor};
+use rustyline::{
+    error::ReadlineError, Cmd as Key, ConditionalEventHandler, DefaultEditor, Event, EventContext, EventHandler, KeyCode,
+    KeyEvent, Modifiers, RepeatCount,
+};
+use std::io::IsTerminal;
 use std::process::Command;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Video {
     id: String,
     title: String,
@@ -22,10 +27,11 @@ enum Cmd {
     Open(String),
     Music,
     All,
+    Back,
     Search(String),
 }
 
-const HELP: &str = "<text>  search YouTube\n<number>  play that result (audio only)\nlist     show last results\nchannel <number>  list that result's channel uploads\nopen <url>  list a channel or playlist URL\nmusic    toggle YouTube Music mode (songs, albums, artists)\nall      play every result in order (e.g. a whole album)\nhelp     this help\nquit     exit (or ctrl-d)\nWhile playing: space pauses, left/right arrows go to the previous/next track, q stops.\nPicking a track from an album, channel or playlist queues the rest of the list.";
+const HELP: &str = "<text>  search YouTube\n<number>  play that result (audio only)\nlist     show last results\nchannel <number>  list that result's channel uploads\nopen <url>  list a channel or playlist URL\nmusic    toggle YouTube Music mode (songs, albums)\nall      play every result in order (e.g. a whole album)\nback     return to the previous list (or backspace on an empty prompt)\nhelp     this help\nquit     exit (or ctrl-d)\nWhile playing: space pauses, left/right arrows go to the previous/next track, q stops.\nPicking a track from an album, channel or playlist queues the rest of the list.";
 
 fn parse_command(line: &str) -> Cmd {
     let line = line.trim();
@@ -36,6 +42,7 @@ fn parse_command(line: &str) -> Cmd {
         "list" => Cmd::List,
         "music" => Cmd::Music,
         "all" => Cmd::All,
+        "back" => Cmd::Back,
         _ if line.starts_with("channel ") => match line[8..].trim().parse() {
             Ok(n) => Cmd::Channel(n),
             Err(_) => Cmd::Search(line.to_string()),
@@ -69,10 +76,29 @@ fn parse_videos(out: &str) -> Vec<Video> {
         .collect()
 }
 
-fn format_video(i: usize, v: &Video) -> String {
-    let dur = if v.duration.is_empty() { String::new() } else { format!(" [{}]", v.duration) };
-    let chan = if v.channel.is_empty() { String::new() } else { format!(" — {}", v.channel) };
-    format!("{:>2}. {}{dur}{chan}", i + 1, v.title)
+fn duration_suffix(v: &Video) -> String {
+    if v.duration.is_empty() { String::new() } else { format!(" [{}]", v.duration) }
+}
+
+fn paint(text: &str, code: &str, color: bool) -> String {
+    if color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.into() }
+}
+
+/// Songs: bold title, cyan artist. Albums: magenta [album] tag, then bold name, cyan artist.
+fn format_video(i: usize, v: &Video, color: bool) -> String {
+    let artist = if v.channel.is_empty() { String::new() } else { format!(" — {}", paint(&v.channel, "36", color)) };
+    let (tag, name) = if is_browse(v) {
+        (format!("{} ", paint("[album]", "35", color)), v.title.strip_prefix("Album - ").unwrap_or(&v.title))
+    } else {
+        (String::new(), v.title.as_str())
+    };
+    format!("{:>2}. {tag}{}{}{artist}", i + 1, paint(name, "1", color), duration_suffix(v))
+}
+
+/// Colour only on a terminal, and not when NO_COLOR is set.
+fn print_list(results: &[Video]) {
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    results.iter().enumerate().for_each(|(i, v)| println!("{}", format_video(i, v, color)));
 }
 
 /// 1-based pick from the last results.
@@ -90,40 +116,57 @@ fn search_args(target: &str) -> Vec<String> {
     ]
 }
 
-/// YouTube Music search page; yt-dlp lists songs, albums and artists from it.
-fn music_search_url(q: &str) -> String {
+// YouTube Music search filters (the `sp` param); the unfiltered page mixes in plain videos.
+const SONGS: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
+const ALBUMS: &str = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
+
+fn music_search_url(q: &str, filter: &str) -> String {
     let enc: String = q
         .bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
         .collect();
-    format!("https://music.youtube.com/search?q={enc}")
+    format!("https://music.youtube.com/search?q={enc}&sp={filter}")
 }
 
 fn is_browse(v: &Video) -> bool {
     v.url.contains("/browse/")
 }
 
-/// Ids to play for pick `i`: just that one, or (queue) it and everything after it.
-fn play_ids(results: &[Video], i: usize, queue: bool) -> Vec<&str> {
+/// Tracks to play for pick `i`: just that one, or (queue) it and everything after it.
+fn play_ids(results: &[Video], i: usize, queue: bool) -> Vec<&Video> {
     let end = if queue { results.len() } else { i + 1 };
-    results[i..end].iter().filter(|v| !is_browse(v)).map(|v| v.id.as_str()).collect()
+    results[i..end].iter().filter(|v| !is_browse(v)).collect()
 }
 
-fn mpv_args(ids: &[&str], input_conf: &str) -> Vec<String> {
-    let mut a: Vec<String> = vec![
+fn watch_url(id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={id}")
+}
+
+/// m3u playlist: each entry gets a title so mpv shows the song name, and a pre-resolved stream URL
+/// (or, if resolving failed, the watch URL for mpv to resolve itself).
+fn m3u(tracks: &[&Video], urls: &[Option<String>]) -> String {
+    let entries = tracks.iter().zip(urls).map(|(v, u)| {
+        let artist = if v.channel.is_empty() { String::new() } else { format!(" — {}", v.channel) };
+        let label = format!("{}{artist}", v.title).replace('\n', " ");
+        format!("#EXTINF:-1,{label}\n{}\n", u.clone().unwrap_or_else(|| watch_url(&v.id)))
+    });
+    format!("#EXTM3U\n{}", entries.collect::<String>())
+}
+
+fn mpv_args(playlist: &str, input_conf: &str) -> Vec<String> {
+    vec![
         "--no-video".into(),
         "--ytdl-format=bestaudio".into(),
         "--msg-level=all=no,statusline=status".into(),
         "--term-playing-msg=".into(),
-        "--term-status-msg=${playlist-pos-1}/${playlist-count}  ${time-pos} / ${duration}".into(),
+        "--term-status-msg=${playlist-pos-1}/${playlist-count}  ${media-title}  ${time-pos} / ${duration}".into(),
         format!("--input-conf={input_conf}"),
-    ];
-    a.extend(ids.iter().map(|id| format!("https://www.youtube.com/watch?v={id}")));
-    a
+        format!("--playlist={playlist}"),
+    ]
 }
 
 // Process glue below: thin wrappers, exercised by hand rather than unit tests.
-fn fetch(target: &str) -> Result<Vec<Video>, String> {
+fn fetch(target: &str, limit: usize) -> Result<Vec<Video>, String> {
     let out = Command::new("yt-dlp")
         .args(search_args(target))
         .output()
@@ -132,66 +175,123 @@ fn fetch(target: &str) -> Result<Vec<Video>, String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     let mut vs = parse_videos(&String::from_utf8_lossy(&out.stdout));
-    // ponytail: artist pages have no tab yt-dlp can list, so music mode shows songs and albums only; ytmusicapi would add artists
-    vs.retain(|v| !is_browse(v) || v.id.starts_with("MPREb_"));
-    resolve_titles(&mut vs);
+    vs.truncate(limit);
+    resolve_meta(&mut vs);
     Ok(vs)
 }
 
-/// Music search returns albums/artists without titles; look each up (in parallel).
-fn resolve_titles(vs: &mut [Video]) {
+/// Songs then albums, searched in parallel.
+/// ponytail: no artists (yt-dlp can't list artist pages); ytmusicapi would add them.
+fn search_music(q: &str) -> Result<Vec<Video>, String> {
+    let (songs, albums) = std::thread::scope(|s| {
+        let songs = s.spawn(|| fetch(&music_search_url(q, SONGS), 15));
+        let albums = fetch(&music_search_url(q, ALBUMS), 5);
+        (songs.join().unwrap(), albums)
+    });
+    let mut all = songs?;
+    all.extend(albums.unwrap_or_default()); // albums are a bonus; songs' errors are the ones that matter
+    Ok(all)
+}
+
+/// Music search results come with no album title and no artist; look each up (in parallel).
+/// ponytail: one yt-dlp process per result (~20 per search); a batched ytmusicapi call would be faster.
+fn resolve_meta(vs: &mut [Video]) {
     let jobs: Vec<_> = vs
         .iter()
         .enumerate()
-        .filter(|(_, v)| v.title == "NA")
+        .filter(|(_, v)| v.url.contains("music.youtube.com") && (v.title == "NA" || v.channel.is_empty()))
         .map(|(i, v)| {
             let u = v.url.clone();
-            (i, std::thread::spawn(move || title_of(&u)))
+            (i, std::thread::spawn(move || meta_of(&u)))
         })
         .collect();
     for (i, job) in jobs {
-        let t = job.join().unwrap_or_default();
+        let (title, artist) = job.join().unwrap_or_default();
         let v = &mut vs[i];
-        v.title = if t.is_empty() { v.id.clone() } else { t };
+        if v.title == "NA" {
+            v.title = if title.is_empty() { v.id.clone() } else { title };
+        }
+        v.channel = if v.channel.is_empty() { artist } else { std::mem::take(&mut v.channel) };
     }
 }
 
-fn title_of(url: &str) -> String {
-    let out = Command::new("yt-dlp").args(["--flat-playlist", "-I1", "--print", "%(playlist_title)s", url]).output();
-    let t = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    na(t.trim_end_matches(" - Videos"))
+/// (album title, artist) for a music URL. Songs have no album title; an album's artist is its first track's.
+fn meta_of(url: &str) -> (String, String) {
+    let args = ["--flat-playlist", "-I1", "--skip-download", "--print", "%(playlist_title)s\t%(artist,channel)s", url];
+    let out = Command::new("yt-dlp").args(args).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let mut f = text.split('\t');
+    (na(f.next().unwrap_or("")), primary_artist(f.next().unwrap_or("")))
+}
+
+/// First credited artist; drops the "- Topic" suffix of auto-generated channels and yt-dlp's "NA".
+/// ponytail: an artist whose name has ", " in it (e.g. "Tyler, the Creator") is cut at the comma.
+fn primary_artist(s: &str) -> String {
+    na(s.split(", ").next().unwrap_or("").trim_end_matches(" - Topic"))
 }
 
 fn channel_url(v: &Video) -> Option<String> {
     (!v.channel_id.is_empty()).then(|| format!("https://www.youtube.com/channel/{}/videos", v.channel_id))
 }
 
-fn play(v: &Video, ids: &[&str]) {
-    println!("▶ {} [{}]", v.title, v.duration);
-    run_mpv(ids);
+fn play(v: &Video, tracks: &[&Video]) {
+    println!("▶ {}{}", v.title, duration_suffix(v));
+    run_mpv(tracks);
 }
 
-fn run_mpv(ids: &[&str]) {
+fn stream_url(id: &str) -> Option<String> {
+    let out = Command::new("yt-dlp").args(["-g", "-f", "bestaudio", &watch_url(id)]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().next().filter(|u| !u.is_empty()).map(str::to_string)
+}
+
+/// mpv's own yt-dlp hook costs ~8s per track (yt-dlp tells it to wait ~6s for the stream), which
+/// shows up as a gap between tracks. So resolve every track's stream URL up front, in parallel,
+/// wait that delay once, and hand mpv a playlist of ready-to-play URLs.
+/// ponytail: start-up is ~9s however long the queue; resolving lazily ahead of the player would start sooner.
+fn run_mpv(tracks: &[&Video]) {
+    println!("loading {} track(s)…", tracks.len());
+    let urls: Vec<Option<String>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = tracks.iter().map(|v| s.spawn(|| stream_url(&v.id))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).collect()
+    });
+    let wait = std::env::var("EARBUD_STREAM_WAIT").ok().and_then(|w| w.parse().ok()).unwrap_or(6);
+    std::thread::sleep(std::time::Duration::from_secs(wait));
+    let tmp = std::env::temp_dir();
+    let (queue, conf) = (tmp.join(format!("earbud-queue-{}.m3u", std::process::id())), tmp.join("earbud-input.conf"));
+    let _ = std::fs::write(&queue, m3u(tracks, &urls));
     // arrows skip tracks instead of seeking
-    let conf = std::env::temp_dir().join("earbud-input.conf");
     let _ = std::fs::write(&conf, "LEFT playlist-prev\nRIGHT playlist-next\n");
-    if let Err(e) = Command::new("mpv").args(mpv_args(ids, &conf.display().to_string())).status() {
+    let args = mpv_args(&queue.display().to_string(), &conf.display().to_string());
+    if let Err(e) = Command::new("mpv").args(args).status() {
         eprintln!("can't run mpv (brew install mpv): {e}");
     }
+    let _ = std::fs::remove_file(&queue);
 }
 
 /// Replaces `results` and prints them; false if nothing was found.
-fn show(results: &mut Vec<Video>, target: &str) -> bool {
-    match fetch(target) {
+fn show(results: &mut Vec<Video>, found: Result<Vec<Video>, String>) -> bool {
+    match found {
         Ok(r) if r.is_empty() => println!("no results"),
         Ok(r) => {
             *results = r;
-            results.iter().enumerate().for_each(|(i, v)| println!("{}", format_video(i, v)));
+            print_list(results);
             return true;
         }
         Err(e) => eprintln!("{e}"),
     }
     false
+}
+
+/// Backspace on an empty prompt means "back": flag it and interrupt the read.
+struct BackKey(Arc<AtomicBool>);
+
+impl ConditionalEventHandler for BackKey {
+    fn handle(&self, _: &Event, _: RepeatCount, _: bool, ctx: &EventContext) -> Option<Key> {
+        ctx.line().is_empty().then(|| {
+            self.0.store(true, Ordering::SeqCst);
+            Key::Interrupt
+        })
+    }
 }
 
 /// First-run check: names the missing tools so a new user knows what to install.
@@ -210,24 +310,33 @@ fn main() {
     let mut rl = DefaultEditor::new().expect("terminal");
     let mut results: Vec<Video> = vec![];
     let mut music = false;
+    let mut stack: Vec<(Vec<Video>, bool)> = vec![]; // earlier lists, for `back`
+    let hotkey = Arc::new(AtomicBool::new(false));
+    rl.bind_sequence(KeyEvent(KeyCode::Backspace, Modifiers::NONE), EventHandler::Conditional(Box::new(BackKey(hotkey.clone()))));
     let mut queue = false; // true when results are an album/channel/playlist, not a search
     println!("\x1b[31m(▶)\x1b[0m earbud — type to search, number to play, help for more");
     loop {
         let line = match rl.readline(if music { "music> " } else { "earbud> " }) {
             Ok(l) => l,
+            Err(ReadlineError::Interrupted) if hotkey.swap(false, Ordering::SeqCst) => "back".into(),
             Err(ReadlineError::Interrupted) => continue,
             Err(_) => break,
         };
         let _ = rl.add_history_entry(line.trim());
+        let prev = (results.clone(), queue);
+        let mut shown = false; // set when a command replaced the list
         match parse_command(&line) {
             Cmd::Empty => {}
             Cmd::Quit => break,
             Cmd::Help => println!("{HELP}"),
-            Cmd::List => results.iter().enumerate().for_each(|(i, v)| println!("{}", format_video(i, v))),
+            Cmd::List => print_list(&results),
             Cmd::Play(n) => match select(&results, n) {
                 Some(v) if is_browse(v) => {
                     let u = v.url.clone();
-                    queue |= show(&mut results, &u);
+                    shown = show(&mut results, fetch(&u, 25));
+                    if shown {
+                        queue = true;
+                    }
                 }
                 Some(v) => play(v, &play_ids(&results, n - 1, queue)),
                 None => println!("no result {n}; search first"),
@@ -237,20 +346,37 @@ fn main() {
                 println!("music mode {}", if music { "on: search YouTube Music; pick an album to open it, `all` plays it" } else { "off" });
             }
             Cmd::All => match play_ids(&results, 0, true) {
-                ids if ids.is_empty() => println!("nothing to play; search first"),
-                ids => run_mpv(&ids),
+                tracks if tracks.is_empty() => println!("nothing to play; search first"),
+                tracks => run_mpv(&tracks),
             },
             Cmd::Channel(n) => match select(&results, n).and_then(channel_url) {
-                Some(u) => queue = show(&mut results, &u) || queue,
+                Some(u) => {
+                    shown = show(&mut results, fetch(&u, 25));
+                    queue |= shown;
+                }
                 None => println!("no channel for result {n}; search first"),
             },
-            Cmd::Open(u) => queue = show(&mut results, &u) || queue,
+            Cmd::Open(u) => {
+                shown = show(&mut results, fetch(&u, 25));
+                queue |= shown;
+            }
+            Cmd::Back => match stack.pop() {
+                Some((r, q)) => {
+                    (results, queue) = (r, q);
+                    print_list(&results);
+                }
+                None => println!("nothing to go back to"),
+            },
             Cmd::Search(q) => {
-                let target = if music { music_search_url(&q) } else { format!("ytsearch10:{q}") };
-                if show(&mut results, &target) {
+                let found = if music { search_music(&q) } else { fetch(&format!("ytsearch10:{q}"), 25) };
+                shown = show(&mut results, found);
+                if shown {
                     queue = false;
                 }
             }
+        }
+        if shown {
+            stack.push(prev);
         }
     }
 }
@@ -296,10 +422,20 @@ mod tests {
 
     #[test]
     fn formats_video() {
-        assert_eq!(format_video(0, &v("x")), " 1. T [1:00] — C");
-        assert_eq!(format_video(9, &v("x")), "10. T [1:00] — C");
+        assert_eq!(format_video(0, &v("x"), false), " 1. T [1:00] — C");
+        assert_eq!(format_video(9, &v("x"), false), "10. T [1:00] — C");
         let bare = Video { duration: "".into(), channel: "".into(), ..v("x") };
-        assert_eq!(format_video(0, &bare), " 1. T");
+        assert_eq!(format_video(0, &bare, false), " 1. T");
+        // album: tag + name without the "Album - " prefix; colour wraps tag, name and artist
+        let mut album = v("MPREb_x");
+        album.title = "Album - Ripe".into();
+        album.url = "https://music.youtube.com/browse/MPREb_x".into();
+        album.duration.clear();
+        assert_eq!(format_video(1, &album, false), " 2. [album] Ripe — C");
+        assert_eq!(
+            format_video(1, &album, true),
+            " 2. \x1b[35m[album]\x1b[0m \x1b[1mRipe\x1b[0m — \x1b[36mC\x1b[0m"
+        );
     }
 
     #[test]
@@ -312,7 +448,7 @@ mod tests {
 
     #[test]
     fn music_urls_and_browse() {
-        assert_eq!(music_search_url("bill evans & co"), "https://music.youtube.com/search?q=bill%20evans%20%26%20co");
+        assert_eq!(music_search_url("bill evans & co", SONGS), format!("https://music.youtube.com/search?q=bill%20evans%20%26%20co&sp={SONGS}"));
         let out = "MPREb_x\tNA\tNA\tNA\tNA\thttps://music.youtube.com/browse/MPREb_x";
         let a = &parse_videos(out)[0];
         assert!(is_browse(a));
@@ -322,13 +458,39 @@ mod tests {
     }
 
     #[test]
+    fn primary_artist_trims() {
+        assert_eq!(primary_artist("Ripe, Lawrence, Brian"), "Ripe");
+        assert_eq!(primary_artist("Release - Topic"), "Release");
+        assert_eq!(primary_artist("NA"), "");
+        assert_eq!(primary_artist(""), "");
+    }
+
+    #[test]
+    fn builds_m3u() {
+        let mut b = v("b");
+        b.title = "Two\nLines".into();
+        b.channel.clear();
+        let text = m3u(&[&v("a"), &b], &[Some("http://direct/a".into()), None]);
+        assert_eq!(
+            text,
+            "#EXTM3U\n#EXTINF:-1,T — C\nhttp://direct/a\n#EXTINF:-1,Two Lines\nhttps://www.youtube.com/watch?v=b\n"
+        );
+    }
+
+    #[test]
+    fn back_parses() {
+        assert_eq!(parse_command("back"), Cmd::Back);
+    }
+
+    #[test]
     fn play_ids_queue() {
         let mut album = v("album");
         album.url = "https://music.youtube.com/browse/MPREb_x".into();
         let rs = vec![v("a"), album, v("b"), v("c")];
-        assert_eq!(play_ids(&rs, 0, false), ["a"]);
-        assert_eq!(play_ids(&rs, 2, true), ["b", "c"]);
-        assert_eq!(play_ids(&rs, 0, true), ["a", "b", "c"]);
+        let ids = |i, q| play_ids(&rs, i, q).iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(0, false), ["a"]);
+        assert_eq!(ids(2, true), ["b", "c"]);
+        assert_eq!(ids(0, true), ["a", "b", "c"]);
     }
 
     #[test]
@@ -346,12 +508,12 @@ mod tests {
         let s = search_args("ytsearch10:lofi");
         assert_eq!(s.last().unwrap(), "ytsearch10:lofi");
         assert!(s.contains(&"--flat-playlist".to_string()));
-        let m = mpv_args(&["abc", "def"], "/tmp/c");
-        assert_eq!(m[m.len() - 2], "https://www.youtube.com/watch?v=abc");
-        assert_eq!(m.last().unwrap(), "https://www.youtube.com/watch?v=def");
+        let m = mpv_args("/tmp/q.m3u", "/tmp/c");
+        assert_eq!(m.last().unwrap(), "--playlist=/tmp/q.m3u");
         assert!(m.contains(&"--no-video".to_string()));
         assert!(m.contains(&"--input-conf=/tmp/c".to_string()));
-        assert!(m.iter().any(|a| a.starts_with("--term-status-msg=") && a.contains("${playlist-pos-1}/${playlist-count}")));
+        let status = m.iter().find(|a| a.starts_with("--term-status-msg=")).unwrap();
+        assert!(status.contains("${playlist-pos-1}/${playlist-count}") && status.contains("${media-title}"));
     }
 
     #[test]
