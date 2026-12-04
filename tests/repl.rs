@@ -116,7 +116,8 @@ fn ctrl_c_keeps_running() {
                 _ => break,
             }
         }
-        from = out.len();
+        // consume only up to the match: the next prompt may already be buffered
+        from += out[from..].find(expect).unwrap_or(0) + expect.len();
     }
     assert!(child.wait().unwrap().success());
     assert!(out.contains("search YouTube"), "REPL quit on ctrl-c: {out}");
