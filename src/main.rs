@@ -100,9 +100,9 @@ fn play(v: &Video) {
 fn main() {
     let mut rl = DefaultEditor::new().expect("terminal");
     let mut results: Vec<Video> = vec![];
-    println!("ytp — type to search, number to play, help for more");
+    println!("earbud — type to search, number to play, help for more");
     loop {
-        let line = match rl.readline("ytp> ") {
+        let line = match rl.readline("earbud> ") {
             Ok(l) => l,
             Err(ReadlineError::Interrupted) => continue,
             Err(_) => break,

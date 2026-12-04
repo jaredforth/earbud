@@ -1,4 +1,4 @@
-# ytp
+# earbud
 
 Search and listen to YouTube from the terminal. A small REPL over
 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (search) and [`mpv`](https://mpv.io) (audio-only playback).
@@ -10,11 +10,11 @@ Search and listen to YouTube from the terminal. A small REPL over
 
 ## Use
 
-    $ ytp
-    ytp> bill evans beautiful love
+    $ earbud
+    earbud> bill evans beautiful love
      1. Beautiful Love ... [5:09] — Bill Evans
      2. ...
-    ytp> 1
+    earbud> 1
     ▶ Beautiful Love ... [5:09]
     00:00:12 / 00:05:09
 
@@ -27,7 +27,7 @@ Search and listen to YouTube from the terminal. A small REPL over
 | `quit`   | exit (`exit`, ctrl-d also work) |
 
 While playing: `space` pauses, `q` stops and returns to the prompt.
-Ctrl-C during playback also exits `ytp`; use `q`.
+Ctrl-C during playback also exits `earbud`; use `q`.
 
 ## Test
 
