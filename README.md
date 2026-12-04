@@ -28,18 +28,29 @@ Search and listen to YouTube from the terminal. A small REPL over
 | `<text>` | search YouTube (top 10)         |
 | `<n>`    | play result *n*, audio only     |
 | `list`   | show the last results           |
+| `channel <n>` | list result *n*'s channel uploads |
+| `open <url>`  | list a channel or playlist URL |
+| `music`  | toggle YouTube Music mode       |
+| `all`    | play every result in order      |
 | `help`   | show help                       |
 | `quit`   | exit (`exit`, ctrl-d also work) |
 
 While playing: `space` pauses, `q` stops and returns to the prompt.
 Ctrl-C during playback also exits `earbud`; use `q`.
 
+## Music mode
+
+`music` switches the prompt to `music>` and searches YouTube Music. Results are
+songs and albums; pick an album to list its tracks, then `all` plays it through.
+Artist pages are hidden: yt-dlp can't list them.
+
 ## Test
 
     cargo test
 
-Unit tests cover all parsing, formatting, selection and argument-building logic.
-The thin wrappers that spawn `yt-dlp`/`mpv` and the REPL loop are tested by hand.
+Unit tests cover parsing, formatting and argument building. `tests/repl.rs` runs the
+real binary against stub `yt-dlp`/`mpv` scripts (and a pty for Ctrl-C), so line
+coverage is 100%.
 
 ## License
 

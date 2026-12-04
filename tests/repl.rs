@@ -3,7 +3,12 @@ use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::PathBuf, process::{
 
 const YTDLP: &str = "#!/bin/sh
 for a in \"$@\"; do last=\"$a\"; done
+case \"$*\" in
+  *playlist_title*) case \"$last\" in *MPREb_x*) echo 'Album - Cool';; esac; exit 0;;
+esac
 case \"$last\" in
+  *music.youtube.com/search*) printf 'S1\\tSong\\t3:00\\tNA\\tNA\\thttps://music.youtube.com/watch?v=S1\\nMPREb_x\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/MPREb_x\\nMPREb_y\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/MPREb_y\\nUCart\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/UCart\\n';;
+  *browse/MPREb_x*) printf 'T1\\tTrack 1\\t1:00\\nT2\\tTrack 2\\t2:00\\n';;
   *none*) ;;
   *fail*) echo boom >&2; exit 1;;
   *) printf 'id1\\tTitle One\\t1:00\\tChan\\tUC1\\nid2\\tTitle Two\\t2:00\\tChan\\tNA\\n';;
@@ -44,8 +49,26 @@ fn full_session() {
     assert!(out.contains("no channel for result 9; search first"));
     assert!(out.contains("no results"));
     assert!(out.contains("list a channel or playlist URL"));
+    assert!(!out.contains("watch?v=id2"), "picking from a search plays only that result");
     assert!(err.contains("boom"));
     assert!(!err.contains("missing:"));
+}
+
+#[test]
+fn music_mode_albums_and_all() {
+    let input = "all\nmusic\nbill evans\nlist\n2\n1\nall\nmusic\nquit\n";
+    let (out, _) = run("music", &[("yt-dlp", YTDLP), ("mpv", MPV)], input);
+    assert!(out.contains("nothing to play; search first"));
+    assert!(out.contains("music mode on"));
+    assert!(out.contains(" 1. Song [3:00]"));
+    assert!(out.contains(" 2. Album - Cool"));
+    assert!(out.contains(" 3. MPREb_y"), "unresolved album falls back to its id");
+    assert!(!out.contains("UCart"), "artist pages can't be listed, so they are hidden");
+    assert!(out.contains(" 1. Track 1 [1:00]"));
+    // picking track 1 of an album queues the rest (T1 then T2); `all` does too
+    assert_eq!(out.matches("watch?v=T1 https://www.youtube.com/watch?v=T2").count(), 2);
+    assert!(out.contains("--input-conf="));
+    assert!(out.contains("music mode off"));
 }
 
 #[test]
