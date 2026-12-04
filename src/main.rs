@@ -84,15 +84,15 @@ fn paint(text: &str, code: &str, color: bool) -> String {
     if color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.into() }
 }
 
-/// Songs: bold title, cyan artist. Albums: magenta [album] tag, then bold name, cyan artist.
+/// Songs: plain title, dim artist. Albums: dim [album] tag, then plain name, dim artist.
 fn format_video(i: usize, v: &Video, color: bool) -> String {
-    let artist = if v.channel.is_empty() { String::new() } else { format!(" — {}", paint(&v.channel, "36", color)) };
+    let artist = if v.channel.is_empty() { String::new() } else { format!(" — {}", paint(&v.channel, "2", color)) };
     let (tag, name) = if is_browse(v) {
-        (format!("{} ", paint("[album]", "35", color)), v.title.strip_prefix("Album - ").unwrap_or(&v.title))
+        (format!("{} ", paint("[album]", "2", color)), v.title.strip_prefix("Album - ").unwrap_or(&v.title))
     } else {
         (String::new(), v.title.as_str())
     };
-    format!("{:>2}. {tag}{}{}{artist}", i + 1, paint(name, "1", color), duration_suffix(v))
+    format!("{:>2}. {tag}{name}{}{artist}", i + 1, duration_suffix(v))
 }
 
 /// Colour only on a terminal, and not when NO_COLOR is set.
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(format_video(9, &v("x"), false), "10. T [1:00] — C");
         let bare = Video { duration: "".into(), channel: "".into(), ..v("x") };
         assert_eq!(format_video(0, &bare, false), " 1. T");
-        // album: tag + name without the "Album - " prefix; colour wraps tag, name and artist
+        // album: tag + name without the "Album - " prefix; dim styling wraps the tag and artist
         let mut album = v("MPREb_x");
         album.title = "Album - Ripe".into();
         album.url = "https://music.youtube.com/browse/MPREb_x".into();
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(format_video(1, &album, false), " 2. [album] Ripe — C");
         assert_eq!(
             format_video(1, &album, true),
-            " 2. \x1b[35m[album]\x1b[0m \x1b[1mRipe\x1b[0m — \x1b[36mC\x1b[0m"
+            " 2. \x1b[2m[album]\x1b[0m Ripe — \x1b[2mC\x1b[0m"
         );
     }
 
