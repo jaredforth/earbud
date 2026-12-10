@@ -36,6 +36,7 @@ fn run(name: &str, tools: &[(&str, &str)], input: &str) -> (String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_earbud"))
         .env("PATH", &dir)
         .env("EARBUD_STREAM_WAIT", "0")
+        .env("EARBUD_SAVED", dir.join("saved.tsv"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -84,6 +85,21 @@ fn music_mode_albums_and_all() {
     assert!(err.contains("boom"), "a failing songs search reports its error");
     // `back` after opening the album shows the search list again (search, list, back)
     assert_eq!(out.matches(" 1. Song [3:00]").count(), 3);
+}
+
+#[test]
+fn save_and_replay() {
+    // empty list, save a video and an album, duplicate, then view and play from the saved list
+    let input = "saved\nsave 1\nlofi\nsave 1\nsave 1\nsave 9\nmusic\nbill evans\nsave 2\nsaved\n1\nunsave 1\nsaved\n";
+    let (out, err) = run("saved", &[("yt-dlp", YTDLP), ("mpv", MPV)], input);
+    assert!(out.contains("nothing saved"));
+    assert!(out.contains("saved: Title One"));
+    assert!(out.contains("already saved: Title One"));
+    assert!(out.contains("saved: Cool"), "album saved without its prefix");
+    assert!(out.contains("no result 9"));
+    assert!(out.contains("http://direct/id1"), "plays from the saved list");
+    assert!(out.contains("removed"));
+    assert!(err.is_empty(), "{err}");
 }
 
 #[test]

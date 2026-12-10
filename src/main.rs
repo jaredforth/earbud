@@ -28,10 +28,16 @@ enum Cmd {
     Music,
     All,
     Back,
+    Save(usize),
+    Unsave(usize),
+    Saved,
     Search(String),
 }
 
-const HELP: &str = "<text>  search YouTube\n<number>  play that result (audio only)\nlist     show last results\nchannel <number>  list that result's channel uploads\nopen <url>  list a channel or playlist URL\nmusic    toggle YouTube Music mode (songs, albums)\nall      play every result in order (e.g. a whole album)\nback     return to the previous list (or backspace on an empty prompt)\nhelp     this help\nquit     exit (or ctrl-d)\nWhile playing: space pauses, left/right arrows go to the previous/next track, q stops.\nPicking a track from an album, channel or playlist queues the rest of the list.";
+const HELP: &str = "<text>  search YouTube\n<number>  play that result (audio only)\nlist     show last results\nchannel <number>  list that result's channel uploads\nopen <url>  list a channel or playlist URL\nmusic    toggle YouTube Music mode (songs, albums)\nall      play every result in order (e.g. a whole album)\nsave <number>  save that result (song, video or album) to your list
+unsave <number>  remove that result from your list
+saved    show your saved list (pick a track to queue the rest)
+back     return to the previous list (or backspace on an empty prompt)\nhelp     this help\nquit     exit (or ctrl-d)\nWhile playing: space pauses, left/right arrows go to the previous/next track, q stops.\nPicking a track from an album, channel or playlist queues the rest of the list.";
 
 fn parse_command(line: &str) -> Cmd {
     let line = line.trim();
@@ -43,6 +49,15 @@ fn parse_command(line: &str) -> Cmd {
         "music" => Cmd::Music,
         "all" => Cmd::All,
         "back" => Cmd::Back,
+        "saved" => Cmd::Saved,
+        _ if line.starts_with("save ") || line.starts_with("unsave ") => {
+            let (word, rest) = line.split_once(' ').unwrap();
+            match rest.trim().parse() {
+                Ok(n) if word == "save" => Cmd::Save(n),
+                Ok(n) => Cmd::Unsave(n),
+                Err(_) => Cmd::Search(line.to_string()),
+            }
+        }
         _ if line.starts_with("channel ") => match line[8..].trim().parse() {
             Ok(n) => Cmd::Channel(n),
             Err(_) => Cmd::Search(line.to_string()),
@@ -74,6 +89,40 @@ fn parse_videos(out: &str) -> Vec<Video> {
             })
         })
         .collect()
+}
+
+/// Saved list: one tab-separated video per line (the format `parse_videos` reads).
+/// $EARBUD_SAVED, else ~/.earbud/saved.tsv.
+fn saved_path() -> std::path::PathBuf {
+    std::env::var_os("EARBUD_SAVED").map(Into::into).unwrap_or_else(|| {
+        std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".earbud/saved.tsv")
+    })
+}
+
+fn load_saved() -> Vec<Video> {
+    parse_videos(&std::fs::read_to_string(saved_path()).unwrap_or_default())
+}
+
+fn video_line(v: &Video) -> String {
+    let clean = |s: &str| s.replace(['\t', '\n'], " ");
+    [&v.id, &v.title, &v.duration, &v.channel, &v.channel_id, &v.url].map(|f| clean(f)).join("\t")
+}
+
+fn store_saved(vs: &[Video]) -> std::io::Result<()> {
+    let p = saved_path();
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(p, vs.iter().map(|v| video_line(v) + "\n").collect::<String>())
+}
+
+/// Adds `v` unless already saved (by id); false if it was a duplicate.
+fn add_saved(saved: &mut Vec<Video>, v: &Video) -> bool {
+    let new = !saved.iter().any(|s| s.id == v.id);
+    if new {
+        saved.push(v.clone());
+    }
+    new
 }
 
 fn duration_suffix(v: &Video) -> String {
@@ -341,6 +390,40 @@ fn main() {
                 Some(v) => play(v, &play_ids(&results, n - 1, queue)),
                 None => println!("no result {n}; search first"),
             },
+            Cmd::Save(n) => match select(&results, n) {
+                Some(v) => {
+                    let mut saved = load_saved();
+                    let msg = if add_saved(&mut saved, v) { "saved" } else { "already saved" };
+                    match store_saved(&saved) {
+                        Ok(()) => println!("{msg}: {}", v.title.strip_prefix("Album - ").unwrap_or(&v.title)),
+                        Err(e) => eprintln!("can't write {}: {e}", saved_path().display()),
+                    }
+                }
+                None => println!("no result {n}; search first"),
+            },
+            Cmd::Unsave(n) => match select(&results, n) {
+                Some(v) => {
+                    let mut saved = load_saved();
+                    let before = saved.len();
+                    saved.retain(|s| s.id != v.id);
+                    match store_saved(&saved) {
+                        Ok(()) if saved.len() < before => println!("removed"),
+                        Ok(()) => println!("not in your saved list"),
+                        Err(e) => eprintln!("can't write {}: {e}", saved_path().display()),
+                    }
+                }
+                None => println!("no result {n}; search first"),
+            },
+            Cmd::Saved => {
+                shown = match load_saved() {
+                    s if s.is_empty() => {
+                        println!("nothing saved; `save <number>` after a search");
+                        false
+                    }
+                    s => show(&mut results, Ok(s)),
+                };
+                queue |= shown;
+            }
             Cmd::Music => {
                 music = !music;
                 println!("music mode {}", if music { "on: search YouTube Music; pick an album to open it, `all` plays it" } else { "off" });
@@ -475,6 +558,23 @@ mod tests {
             text,
             "#EXTM3U\n#EXTINF:-1,T — C\nhttp://direct/a\n#EXTINF:-1,Two Lines\nhttps://www.youtube.com/watch?v=b\n"
         );
+    }
+
+    #[test]
+    fn saved_roundtrip_and_dedup() {
+        let mut a = v("a");
+        a.title = "Tab\there\nnewline".into();
+        let line = video_line(&a);
+        assert_eq!(line, "a\tTab here newline\t1:00\tC\tUC1\t");
+        assert_eq!(parse_videos(&line)[0], Video { title: "Tab here newline".into(), ..a.clone() });
+        let mut saved = vec![];
+        assert!(add_saved(&mut saved, &a));
+        assert!(!add_saved(&mut saved, &a));
+        assert_eq!(saved.len(), 1);
+        assert_eq!(parse_command("save 2"), Cmd::Save(2));
+        assert_eq!(parse_command("unsave 2"), Cmd::Unsave(2));
+        assert_eq!(parse_command("saved"), Cmd::Saved);
+        assert_eq!(parse_command("save me"), Cmd::Search("save me".into()));
     }
 
     #[test]

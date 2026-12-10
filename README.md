@@ -30,6 +30,8 @@ Search and listen to YouTube from the terminal. A small REPL over
 | `list`   | show the last results           |
 | `channel <n>` | list result *n*'s channel uploads |
 | `open <url>`  | list a channel or playlist URL |
+| `save <n>` / `unsave <n>` | add/remove result *n* in your saved list |
+| `saved`  | show the saved list (pick a track to queue the rest) |
 | `music`  | toggle YouTube Music mode       |
 | `all`    | play every result in order      |
 | `help`   | show help                       |
@@ -37,6 +39,11 @@ Search and listen to YouTube from the terminal. A small REPL over
 
 While playing: `space` pauses, `q` stops and returns to the prompt.
 Ctrl-C during playback also exits `earbud`; use `q`.
+
+## Saved list
+
+`save <n>` stores a song, video or album in `~/.earbud/saved.tsv` (override with `$EARBUD_SAVED`);
+`saved` lists it. The file is plain tab-separated text, one entry per line.
 
 ## Music mode
 
