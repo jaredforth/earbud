@@ -44,6 +44,8 @@ Ctrl-C during playback also exits `earbud`; use `q`.
 
 `save <n>` stores a song, video or album in `~/.earbud/saved.tsv` (override with `$EARBUD_SAVED`);
 `saved` lists it. The file is plain tab-separated text, one entry per line.
+Saved songs and videos are also downloaded to `audio/` beside it and played from there (`unsave` deletes the file).
+Saving an album downloads all its tracks.
 
 ## Music mode
 

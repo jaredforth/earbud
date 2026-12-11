@@ -288,7 +288,29 @@ fn play(v: &Video, tracks: &[&Video]) {
     run_mpv(tracks);
 }
 
+/// Saved tracks are downloaded next to the saved list: <saved dir>/audio/<id>.<ext>.
+fn audio_dir() -> std::path::PathBuf {
+    saved_path().parent().unwrap_or(std::path::Path::new(".")).join("audio")
+}
+
+fn local_file(id: &str) -> Option<String> {
+    std::fs::read_dir(audio_dir()).ok()?.flatten().map(|e| e.path()).find_map(|p| {
+        let name = p.file_name()?.to_str()?;
+        (name.strip_prefix(id)?.starts_with('.') && !name.ends_with(".part")).then(|| p.display().to_string())
+    })
+}
+
+fn download(v: &Video) -> bool {
+    let _ = std::fs::create_dir_all(audio_dir());
+    let out = audio_dir().join("%(id)s.%(ext)s");
+    let args = ["-f", "bestaudio", "--no-playlist", "-o", &out.display().to_string(), &watch_url(&v.id)];
+    Command::new("yt-dlp").args(args).output().is_ok_and(|o| o.status.success())
+}
+
 fn stream_url(id: &str) -> Option<String> {
+    if let Some(f) = local_file(id) {
+        return Some(f);
+    }
     let out = Command::new("yt-dlp").args(["-g", "-f", "bestaudio", &watch_url(id)]).output().ok()?;
     String::from_utf8_lossy(&out.stdout).lines().next().filter(|u| !u.is_empty()).map(str::to_string)
 }
@@ -304,7 +326,9 @@ fn run_mpv(tracks: &[&Video]) {
         jobs.into_iter().map(|j| j.join().unwrap()).collect()
     });
     let wait = std::env::var("EARBUD_STREAM_WAIT").ok().and_then(|w| w.parse().ok()).unwrap_or(6);
-    std::thread::sleep(std::time::Duration::from_secs(wait));
+    if tracks.iter().any(|v| local_file(&v.id).is_none()) {
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+    }
     let tmp = std::env::temp_dir();
     let (queue, conf) = (tmp.join(format!("earbud-queue-{}.m3u", std::process::id())), tmp.join("earbud-input.conf"));
     let _ = std::fs::write(&queue, m3u(tracks, &urls));
@@ -395,7 +419,17 @@ fn main() {
                     let mut saved = load_saved();
                     let msg = if add_saved(&mut saved, v) { "saved" } else { "already saved" };
                     match store_saved(&saved) {
-                        Ok(()) => println!("{msg}: {}", v.title.strip_prefix("Album - ").unwrap_or(&v.title)),
+                        Ok(()) => {
+                            println!("{msg}: {}", v.title.strip_prefix("Album - ").unwrap_or(&v.title));
+                            // albums are browse pages: download their tracks
+                            let tracks = if is_browse(v) { fetch(&v.url, 100).unwrap_or_default() } else { vec![v.clone()] };
+                            for t in tracks.iter().filter(|t| !is_browse(t) && local_file(&t.id).is_none()) {
+                                println!("downloading {}…", t.title);
+                                if !download(t) {
+                                    eprintln!("download failed; it will stream instead");
+                                }
+                            }
+                        }
                         Err(e) => eprintln!("can't write {}: {e}", saved_path().display()),
                     }
                 }
@@ -406,6 +440,15 @@ fn main() {
                     let mut saved = load_saved();
                     let before = saved.len();
                     saved.retain(|s| s.id != v.id);
+                    if saved.len() < before {
+                        // an album's tracks go too, unless saved on their own
+                        let tracks = if is_browse(v) { fetch(&v.url, 100).unwrap_or_default() } else { vec![v.clone()] };
+                        for t in tracks.iter().filter(|t| !saved.iter().any(|s| s.id == t.id)) {
+                            if let Some(f) = local_file(&t.id) {
+                                let _ = std::fs::remove_file(f);
+                            }
+                        }
+                    }
                     match store_saved(&saved) {
                         Ok(()) if saved.len() < before => println!("removed"),
                         Ok(()) => println!("not in your saved list"),
