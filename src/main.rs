@@ -288,23 +288,29 @@ fn play(v: &Video, tracks: &[&Video]) {
     run_mpv(tracks);
 }
 
-/// Saved tracks are downloaded next to the saved list: <saved dir>/audio/<id>.<ext>.
+/// Downloads live next to the saved list, in <saved dir>/audio/, named `<title> [<id>].<ext>`;
+/// an album's tracks sit in a folder named after the album. The id in the name is how we find them again.
 fn audio_dir() -> std::path::PathBuf {
     saved_path().parent().unwrap_or(std::path::Path::new(".")).join("audio")
 }
 
 fn local_file(id: &str) -> Option<String> {
-    std::fs::read_dir(audio_dir()).ok()?.flatten().map(|e| e.path()).find_map(|p| {
-        let name = p.file_name()?.to_str()?;
-        (name.strip_prefix(id)?.starts_with('.') && !name.ends_with(".part")).then(|| p.display().to_string())
+    let (tag, old) = (format!(" [{id}]."), format!("{id}.")); // `old`: 0.2.0 named files <id>.<ext>
+    let root = audio_dir();
+    let subdirs = std::fs::read_dir(&root).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir());
+    std::iter::once(root.clone()).chain(subdirs).find_map(|d| {
+        std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find_map(|p| {
+            let name = p.file_name()?.to_str()?;
+            ((name.contains(&tag) || name.starts_with(&old)) && !name.ends_with(".part")).then(|| p.display().to_string())
+        })
     })
 }
 
-fn download(v: &Video) -> bool {
-    let _ = std::fs::create_dir_all(audio_dir());
-    let out = audio_dir().join("%(id)s.%(ext)s");
-    let args = ["-f", "bestaudio", "--no-playlist", "-o", &out.display().to_string(), &watch_url(&v.id)];
-    Command::new("yt-dlp").args(args).output().is_ok_and(|o| o.status.success())
+fn download(v: &Video, dir: &std::path::Path) -> bool {
+    let _ = std::fs::create_dir_all(dir);
+    // yt-dlp makes the title safe for a file name
+    let args = ["-f", "bestaudio", "--no-playlist", "-o", "%(title)s [%(id)s].%(ext)s", &watch_url(&v.id)];
+    Command::new("yt-dlp").current_dir(dir).args(args).output().is_ok_and(|o| o.status.success())
 }
 
 fn stream_url(id: &str) -> Option<String> {
@@ -420,12 +426,16 @@ fn main() {
                     let msg = if add_saved(&mut saved, v) { "saved" } else { "already saved" };
                     match store_saved(&saved) {
                         Ok(()) => {
-                            println!("{msg}: {}", v.title.strip_prefix("Album - ").unwrap_or(&v.title));
-                            // albums are browse pages: download their tracks
+                            let name = v.title.strip_prefix("Album - ").unwrap_or(&v.title);
+                            println!("{msg}: {name}");
+                            // albums are browse pages: download their tracks into audio/<album>/ (the title is
+                            // remote text: no separators, no leading dots, so it can't leave that directory)
+                            let album = name.replace(['/', '\\'], "_");
+                            let dir = audio_dir().join(if is_browse(v) { album.trim_start_matches('.') } else { "" });
                             let tracks = if is_browse(v) { fetch(&v.url, 100).unwrap_or_default() } else { vec![v.clone()] };
                             for t in tracks.iter().filter(|t| !is_browse(t) && local_file(&t.id).is_none()) {
                                 println!("downloading {}…", t.title);
-                                if !download(t) {
+                                if !download(t, &dir) {
                                     eprintln!("download failed; it will stream instead");
                                 }
                             }
@@ -445,7 +455,9 @@ fn main() {
                         let tracks = if is_browse(v) { fetch(&v.url, 100).unwrap_or_default() } else { vec![v.clone()] };
                         for t in tracks.iter().filter(|t| !saved.iter().any(|s| s.id == t.id)) {
                             if let Some(f) = local_file(&t.id) {
-                                let _ = std::fs::remove_file(f);
+                                let _ = std::fs::remove_file(&f);
+                                // drop the album folder once empty; rmdir refuses a non-empty one
+                                let _ = std::path::Path::new(&f).parent().map(std::fs::remove_dir);
                             }
                         }
                     }

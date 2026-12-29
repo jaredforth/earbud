@@ -4,7 +4,7 @@ use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::PathBuf, process::{
 const YTDLP: &str = "#!/bin/sh
 for a in \"$@\"; do last=\"$a\"; done
 case \"$*\" in
-  \"-f bestaudio --no-playlist -o \"*) echo audio > \"${5%/*}/${last##*=}.m4a\"; exit 0;;
+  \"-f bestaudio --no-playlist -o \"*) echo audio > \"Stub [${last##*=}].m4a\"; exit 0;;
   \"-g \"*) case \"$last\" in *v=T2*) exit 1;; esac; echo \"http://direct/${last##*=}\"; exit 0;;
   *playlist_title*) case \"$last\" in *MPREb_x*) printf 'Album - Cool\\tCool Artist, Guest - Topic\\n';; *watch?v=S1*) printf 'NA\\tSong Artist\\n';; esac; exit 0;;
 esac
@@ -91,14 +91,15 @@ fn music_mode_albums_and_all() {
 #[test]
 fn save_and_replay() {
     // empty list, save a video and an album, duplicate, then view and play from the saved list
-    let input = "saved\nsave 1\nlofi\nsave 1\nsave 1\nsave 9\nmusic\nbill evans\nsave 2\nsaved\n1\nunsave 1\nsaved\n";
+    let input = "saved\nsave 1\nlofi\nsave 1\nsave 1\nsave 9\nmusic\nbill evans\nsave 2\nsaved\n1\nunsave 1\nsaved\n1\n1\n";
     let (out, err) = run("saved", &[("yt-dlp", YTDLP), ("mpv", MPV)], input);
     assert!(out.contains("nothing saved"));
     assert!(out.contains("saved: Title One"));
     assert!(out.contains("already saved: Title One"));
     assert!(out.contains("saved: Cool"), "album saved without its prefix");
     assert!(out.contains("no result 9"));
-    assert!(out.contains("audio/id1.m4a"), "plays the downloaded file, not the stream");
+    assert!(out.contains("/audio/Stub [id1].m4a"), "plays the downloaded file, not the stream");
+    assert!(out.contains("/audio/Cool/Stub [T1].m4a"), "album tracks go in a folder named after the album");
     assert!(!out.contains("http://direct/id1"));
     assert!(out.contains("downloading Track 2"), "saving an album downloads its tracks");
     assert!(out.contains("removed"));
