@@ -4,7 +4,7 @@ use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::PathBuf, process::{
 const YTDLP: &str = "#!/bin/sh
 for a in \"$@\"; do last=\"$a\"; done
 case \"$*\" in
-  \"-f bestaudio --no-playlist -o \"*) echo audio > \"Stub [${last##*=}].m4a\"; exit 0;;
+  \"-f bestaudio --no-playlist -o \"*) case \"$last\" in *T2*) : > \"${0%/*}/offline\";; esac; echo audio > \"Stub [${last##*=}].m4a\"; exit 0;;
   \"-g \"*) case \"$last\" in *v=T2*) exit 1;; esac; echo \"http://direct/${last##*=}\"; exit 0;;
   *playlist_title*) case \"$last\" in *MPREb_x*) printf 'Album - Cool\\tCool Artist, Guest - Topic\\n';; *watch?v=S1*) printf 'NA\\tSong Artist\\n';; esac; exit 0;;
 esac
@@ -13,7 +13,7 @@ case \"$last\" in
   *music.youtube.com/search*sp=EgWKAQIIAW*) printf 'S1\\tSong\\t3:00\\tNA\\tNA\\thttps://music.youtube.com/watch?v=S1\\n';;
   *music.youtube.com/search*sp=EgWKAQIYAW*) printf 'MPREb_x\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/MPREb_x\\nMPREb_y\\tNA\\tNA\\tNA\\tNA\\thttps://music.youtube.com/browse/MPREb_y\\n';;
   *browse/MPREb_y*) ;;
-  *browse/MPREb_x*) printf 'T1\\tTrack 1\\t1:00\\nT2\\tTrack 2\\t2:00\\n';;
+  *browse/MPREb_x*) [ -e \"${0%/*}/offline\" ] && { echo offline >&2; exit 1; }; printf 'T1\\tTrack 1\\t1:00\\nT2\\tTrack 2\\t2:00\\n';;
   *none*) ;;
   *fail*) echo boom >&2; exit 1;;
   *) printf 'id1\\tTitle One\\t1:00\\tChan\\tUC1\\nid2\\tTitle Two\\t2:00\\tChan\\tNA\\n';;
@@ -102,6 +102,8 @@ fn save_and_replay() {
     assert!(out.contains("/audio/Cool/Stub [T1].m4a"), "album tracks go in a folder named after the album");
     assert!(!out.contains("http://direct/id1"));
     assert!(out.contains("downloading Track 2"), "saving an album downloads its tracks");
+    // the stub's network "goes down" once the album's last track is downloaded: the album still opens, from its saved track list
+    assert!(out.contains(" 1. Track 1 [1:00]"));
     assert!(out.contains("removed"));
     assert!(err.is_empty(), "{err}");
 }

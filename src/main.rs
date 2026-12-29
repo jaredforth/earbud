@@ -294,6 +294,20 @@ fn audio_dir() -> std::path::PathBuf {
     saved_path().parent().unwrap_or(std::path::Path::new(".")).join("audio")
 }
 
+/// audio/<album>/ for a saved album. The title is remote text: no separators and no leading dots,
+/// so it can't leave the audio directory.
+fn album_dir(v: &Video) -> std::path::PathBuf {
+    let name = v.title.strip_prefix("Album - ").unwrap_or(&v.title).replace(['/', '\\'], "_");
+    let name = name.trim_start_matches('.');
+    audio_dir().join(if name.is_empty() { &v.id } else { name })
+}
+
+/// A saved album's track list, kept beside its files so the album opens with no network.
+fn saved_tracks(v: &Video) -> Option<Vec<Video>> {
+    let t = parse_videos(&std::fs::read_to_string(album_dir(v).join("tracks.tsv")).ok()?);
+    (!t.is_empty()).then_some(t)
+}
+
 fn local_file(id: &str) -> Option<String> {
     let (tag, old) = (format!(" [{id}]."), format!("{id}.")); // `old`: 0.2.0 named files <id>.<ext>
     let root = audio_dir();
@@ -411,8 +425,8 @@ fn main() {
             Cmd::List => print_list(&results),
             Cmd::Play(n) => match select(&results, n) {
                 Some(v) if is_browse(v) => {
-                    let u = v.url.clone();
-                    shown = show(&mut results, fetch(&u, 25));
+                    let found = saved_tracks(v).map(Ok).unwrap_or_else(|| fetch(&v.url, 25));
+                    shown = show(&mut results, found);
                     if shown {
                         queue = true;
                     }
@@ -428,11 +442,13 @@ fn main() {
                         Ok(()) => {
                             let name = v.title.strip_prefix("Album - ").unwrap_or(&v.title);
                             println!("{msg}: {name}");
-                            // albums are browse pages: download their tracks into audio/<album>/ (the title is
-                            // remote text: no separators, no leading dots, so it can't leave that directory)
-                            let album = name.replace(['/', '\\'], "_");
-                            let dir = audio_dir().join(if is_browse(v) { album.trim_start_matches('.') } else { "" });
+                            // albums are browse pages: download their tracks into audio/<album>/
                             let tracks = if is_browse(v) { fetch(&v.url, 100).unwrap_or_default() } else { vec![v.clone()] };
+                            let dir = if is_browse(v) { album_dir(v) } else { audio_dir() };
+                            if is_browse(v) && !tracks.is_empty() {
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::fs::write(dir.join("tracks.tsv"), tracks.iter().map(|t| video_line(t) + "\n").collect::<String>());
+                            }
                             for t in tracks.iter().filter(|t| !is_browse(t) && local_file(&t.id).is_none()) {
                                 println!("downloading {}…", t.title);
                                 if !download(t, &dir) {
@@ -452,13 +468,16 @@ fn main() {
                     saved.retain(|s| s.id != v.id);
                     if saved.len() < before {
                         // an album's tracks go too, unless saved on their own
-                        let tracks = if is_browse(v) { fetch(&v.url, 100).unwrap_or_default() } else { vec![v.clone()] };
+                        let tracks = if is_browse(v) { saved_tracks(v).unwrap_or_else(|| fetch(&v.url, 100).unwrap_or_default()) } else { vec![v.clone()] };
                         for t in tracks.iter().filter(|t| !saved.iter().any(|s| s.id == t.id)) {
                             if let Some(f) = local_file(&t.id) {
-                                let _ = std::fs::remove_file(&f);
-                                // drop the album folder once empty; rmdir refuses a non-empty one
-                                let _ = std::path::Path::new(&f).parent().map(std::fs::remove_dir);
+                                let _ = std::fs::remove_file(f);
                             }
+                        }
+                        if is_browse(v) {
+                            // drop the album folder once empty; rmdir refuses a non-empty one
+                            let _ = std::fs::remove_file(album_dir(v).join("tracks.tsv"));
+                            let _ = std::fs::remove_dir(album_dir(v));
                         }
                     }
                     match store_saved(&saved) {

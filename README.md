@@ -46,6 +46,7 @@ Ctrl-C during playback also exits `earbud`; use `q`.
 `saved` lists it. The file is plain tab-separated text, one entry per line.
 Saved songs and videos are also downloaded to `audio/` beside it, as `<title> [<id>].<ext>`, and played from there
 (`unsave` deletes the file). Saving an album downloads all its tracks into a folder named after the album.
+Downloaded songs and albums play with no network: `saved`, then pick one.
 
 ## Music mode
 
